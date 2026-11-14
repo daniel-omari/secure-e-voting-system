@@ -372,7 +372,7 @@ class VotingServerHandler(BaseHTTPRequestHandler):
         
 # Start the HTTP server on localhost:5000 and run until interrupted.
 def run_server(server_class=HTTPServer, handler_class=VotingServerHandler, port=5000):
-    server_address = ('', port)
+    server_address = ('127.0.0.1', port)  # loopback only: the admin endpoints have no authentication
     httpd = server_class(server_address, handler_class)
     print(f"Starting server on port {port}...")
 

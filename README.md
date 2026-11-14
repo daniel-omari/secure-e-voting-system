@@ -72,6 +72,17 @@ This is an educational project: the goal was to apply the cryptographic primitiv
 correctly, not to build a production election system. Known limitations, deliberate for a
 coursework demo but worth stating explicitly:
 
+- **No admin authentication.** Opening and closing the election, fetching tally shares and
+  publishing the result are plain unauthenticated endpoints, so the server only listens on
+  loopback. Anyone who can reach it can collect all five shares, which means the 3-of-5
+  threshold demonstrates the secret-sharing maths rather than enforcing a real separation of
+  trustees. A real system would give each trustee their own share over an authenticated channel.
+- **The server is trusted with the count.** It tallies the plaintext votes itself and only
+  secret-shares the totals afterwards, and each stored ballot links a voter to their choice.
+  There is no ballot secrecy against the server.
+- **Rate limit before authentication.** The per-voter rate limit is keyed on the `voter_id`
+  in the request and checked before the signature, so an attacker could use someone else's
+  ID to slow that voter down. Limiting after verification (or per connection) would avoid it.
 - **Small tally prime.** Tally shares live in a field of ~1000 elements, so per-candidate
   counts above the prime would wrap around. A real deployment would use a much larger prime.
 - **Votes are replayable across restarts.** The signed message is just `voter_id,candidate`
