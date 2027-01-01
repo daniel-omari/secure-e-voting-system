@@ -1,25 +1,18 @@
 import json
 import os
-from cryptography.hazmat.primitives.asymmetric import ec
+
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.backends import default_backend
+from cryptography.hazmat.primitives.asymmetric import ec
 
 # Constants for file names and directories
 PUBLIC_KEYS_DB_FILE = "public_keys.json"
 privateKeyDir = "private_keys"
 
-# Ensure the private keys directory exists
-if not os.path.exists(privateKeyDir):
-    os.makedirs(privateKeyDir)
-
 # Generate an ECDSA (SECP256R1) key pair for a voter: save the private key
 # locally as PEM and return the public key as a PEM string for the public DB.
 def generate_key_pair(voter_id_prefix):
     # Generate a new ECDSA private key using the SECP256R1 curve
-    private_key = ec.generate_private_key(
-        ec.SECP256R1(),
-        default_backend()
-    )
+    private_key = ec.generate_private_key(ec.SECP256R1())
 
     # Serialize and save the private key to a PEM file (no encryption)
     private_pem = private_key.private_bytes(
@@ -28,7 +21,9 @@ def generate_key_pair(voter_id_prefix):
         encryption_algorithm=serialization.NoEncryption()
     )
     privateKeyPath = os.path.join(privateKeyDir, f"{voter_id_prefix}_private.pem")
-    with open(privateKeyPath, "wb") as f:
+    os.makedirs(privateKeyDir, exist_ok=True)
+    fd = os.open(privateKeyPath, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600) # only the owner can read it
+    with os.fdopen(fd, "wb") as f:
         f.write(private_pem)
     print(f"Private key for voter {voter_id_prefix} saved to {privateKeyPath}")
 
@@ -66,20 +61,20 @@ def main():
                 public_keys_db = json.load(f)
                 print(f"Loaded existing public key database from {PUBLIC_KEYS_DB_FILE}")
             except json.JSONDecodeError:
-                print(f"Warning: {PUBLIC_KEYS_DB_FILE} is corrupted or empty. Starting new database.")
-                public_keys_db = {}
+                # Starting over would lock out everyone who's already registered.
+                print(f"Error: {PUBLIC_KEYS_DB_FILE} is corrupted. Restore or remove it, then try again.")
+                return
     else:
         print("No existing public key database found. Creating a new one.")
 
     # Generate key pairs for each voter and update the public key database
-    for i in range(num_voters):
-        voter_id_prefix = f"voter_{i+1}" # Simple voter ID scheme
-        if voter_id_prefix in public_keys_db:
-            print(f"Voter ID {voter_id_prefix} already exists. Overwriting its key pair.")
-
-        public_pem = generate_key_pair(voter_id_prefix)
-        public_keys_db[voter_id_prefix] = public_pem
-        # The print statement is already inside generate_key_pair
+    # Numbering carries on after the voters already registered, so nobody's key is replaced.
+    next_number = 1
+    for _ in range(num_voters):
+        while f"voter_{next_number}" in public_keys_db:
+            next_number += 1
+        voter_id_prefix = f"voter_{next_number}" # Simple voter ID scheme
+        public_keys_db[voter_id_prefix] = generate_key_pair(voter_id_prefix)
 
     # Save the updated public key database to disk
     with open(PUBLIC_KEYS_DB_FILE, "w") as f:
@@ -89,5 +84,3 @@ def main():
 
 if __name__ == '__main__':
     main()
-
-# --- END OF FILE registrar.py ---

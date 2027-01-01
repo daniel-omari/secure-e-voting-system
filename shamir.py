@@ -1,13 +1,12 @@
 import random
 import secrets
-from typing import List, Tuple
 
 # A secret share: (x-index, f(x) value).
-Share = Tuple[int, int]
+Share = tuple[int, int]
 
 # Evaluate polynomial f(x) at point x, modulo prime p.
 # coeffs[0] is the secret (constant term); the rest are the random coefficients.
-def eval_polynomial(coeffs: List[int], x: int, p: int) -> int:
+def eval_polynomial(coeffs: list[int], x: int, p: int) -> int:
     result = 0
     power = 1
     for c in coeffs:
@@ -18,7 +17,7 @@ def eval_polynomial(coeffs: List[int], x: int, p: int) -> int:
 # Split `secret` into n shares with a recovery threshold of t, over prime field p.
 # Builds a random degree-(t-1) polynomial whose constant term is the secret,
 # then samples it at x = 1..n.
-def generate_shares(secret: int, n: int, t: int, p: int) -> List[Share]:
+def generate_shares(secret: int, n: int, t: int, p: int) -> list[Share]:
     if t > n:
         raise ValueError("Threshold (t) cannot be greater than the number of shares (n).")
     if secret >= p or secret < 0:
@@ -36,7 +35,7 @@ def generate_shares(secret: int, n: int, t: int, p: int) -> List[Share]:
     return shares
 
 # Recover f(0) (the secret) from a set of shares using Lagrange interpolation.
-def lagrange_interpolate_at_zero(x_s: List[int], y_s: List[int], prime: int) -> int:
+def lagrange_interpolate_at_zero(x_s: list[int], y_s: list[int], prime: int) -> int:
     assert len(x_s) == len(y_s), "x_s and y_s must have the same length"
     k = len(x_s)
     total = 0
@@ -48,18 +47,16 @@ def lagrange_interpolate_at_zero(x_s: List[int], y_s: List[int], prime: int) -> 
             if m == j:
                 continue
             xm = x_s[m]
-            num = (num * (-xm)) % prime      
+            num = (num * (-xm)) % prime
             den = (den * (xj - xm)) % prime
         
-        if den < 0:
-            den += prime
         inv_den = pow(den, -1, prime)
         lj = (num * inv_den) % prime
         total = (total + yj * lj) % prime
     return total
 
 # Reconstruct the secret from any t-or-more shares.
-def reconstruct(shares_subset: List[Share], p: int) -> int:
+def reconstruct(shares_subset: list[Share], p: int) -> int:
     if not shares_subset:
         raise ValueError("Cannot reconstruct secret from an empty list of shares.")
     if len(shares_subset) < 2:
@@ -99,6 +96,8 @@ def is_probable_prime(n: int, rounds: int = 8) -> bool:
 
 # Smallest probable prime >= m, used to size the field for secret sharing.
 def next_probable_prime_at_least(m: int) -> int:
+    if m <= 2:
+        return 2
     candidate = m if m % 2 == 1 else m + 1
     while not is_probable_prime(candidate):
         candidate += 2
@@ -116,7 +115,7 @@ def demo():
     - Shows failure with a tampered share.
     """
 
-    prime = 2**127 - 1
+    prime = next_probable_prime_at_least(2**127)
     secret = 42
     n = 6
     t = 3
@@ -128,7 +127,7 @@ def demo():
     for i, (idx, val) in enumerate(all_shares):
         print(f" Share {idx}: {val}")
 
-    def try_reconstruct(shares_to_use: List[Share], description: str, expected_match: bool = True):
+    def try_reconstruct(shares_to_use: list[Share], description: str, expected_match: bool = True):
         print(f"\n- {description}:")
         print(f"  Shares used ({len(shares_to_use)} shares): {shares_to_use}")
         try:
@@ -162,13 +161,13 @@ def demo():
         expected_match=False # We expect it NOT to match, or to raise an error
     )
 
-#   Tampered share: should produce a wrong result.
+#   Tampered share: should produce a wrong result, with no warning. vss.py adds the check.
     tampered_shares = list(all_shares[:t]) # Make a copy of first 't' shares
     # Choose a share to tamper, e.g., the first one
     original_val = tampered_shares[0][1]
     tampered_shares[0] = (tampered_shares[0][0], (tampered_shares[0][1] + 100) % prime) # Tamper value
     
-    print(f"\n- 5. Attempting reconstruction with a tampered share:")
+    print("\n- 5. Attempting reconstruction with a tampered share:")
     print(f"  Shares used (first share tampered from {original_val} to {tampered_shares[0][1]}): {tampered_shares}")
     try:
         reconstructed_val = reconstruct(tampered_shares, prime)
