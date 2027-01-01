@@ -1,383 +1,294 @@
 # Voting server: HTTP API, JSON handling, ECDSA verification, URL parsing and threading.
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import base64  # For decoding the base64 signature from the client
+import binascii
 import json
-import os
-import time # for rate limiting
-import threading # for threading lock
-from urllib.parse import urlparse, parse_qs # to parse URLs
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.backends import default_backend
+import secrets
+import threading  # for threading lock
+import time  # for rate limiting
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse  # to parse URLs
+
 from cryptography.exceptions import InvalidSignature
-import base64 # For decoding the base64 signature from the client
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 
-from shamir import generate_shares, reconstruct, next_probable_prime_at_least, Share
-TALLY_N_SHARES = 5 # total number of shares for each candidate's tally
+import vss
+from tokens import header_matches, load_token
+
+TALLY_N_SHARES = 5 # total number of shares for each candidate's tally, one per trustee
 TALLY_THRESHOLD = 3 # minimum shares required to reconstruct the tally
-TALLY_SHAMIR_PRIME = next_probable_prime_at_least(1000) 
-PUBLIC_FINAL_TALLY = None
 
-
-# Lock guarding all shared mutable state against concurrent requests; election starts CLOSED.
-election_state_lock = threading.Lock()
-ELECTION_STATE = {"status": "CLOSED"} # possible states "open" and "closed" for now..
-
-# In-memory vote tally. The election runs with three fixed candidates.
-VOTE_COUNTS = {
-    "Alice": 0,
-    "Bob": 0,
-    "Charlie": 0
-}
-
-# Allowed candidates list
-ALLOWED_CANDIDATES = list(VOTE_COUNTS.keys())
-
-TALLY_SHARES = {
-    "Alice": [],
-    "Bob": [],
-    "Charlie": []
-}
+# Allowed candidates list. The election runs with three fixed candidates.
+ALLOWED_CANDIDATES = ["Alice", "Bob", "Charlie"]
 
 PUBLIC_KEYS_DB_FILE = "public_keys.json"
-PUBLIC_KEYS_DATABASE = {} # will hold loaded public keys
+MAX_BODY_BYTES = 10_000
+REQUEST_TIMEOUT_SECONDS = 10 # drop clients that connect and then stall
 
-LAST_REQUEST_TIME = {} # keep track the last request time for each voter_id
-RATE_LIMIT_SECONDS = 0.5 # allow one request per voter_id every 0.5 sec (protection against DoS attacks)
+# Each address may send this many votes a second (basic DoS protection). It's per address
+# and not per voter ID, so nobody can use up someone else's allowance by sending their ID.
+MAX_VOTES_PER_SECOND = 20
+
+
+# Everything about the running election. `lock` guards all of it against concurrent requests.
+class Election:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.public_keys = {}
+        self.final_tally = None # published by the admin
+        self.status = "CLOSED"
+        self.reset()
+
+    # Start from zero, under a new ID. Voters sign the ID with their vote, so a ballot
+    # from an earlier election, or from before a restart, can't be used again.
+    def reset(self):
+        self.election_id = secrets.token_hex(16)
+        self.vote_counts = {c: 0 for c in ALLOWED_CANDIDATES}
+        self.voted_ids = set() # used to prevent double voting
+        self.ballots = [] # audit log of accepted ballots
+        self.shares = {} # candidate -> one share per trustee
+        self.commitments = {} # candidate -> public values to check those shares against
+
+
+election = Election()
+ADMIN_TOKEN = load_token("admin", create=True)
+TRUSTEE_TOKENS = {i: load_token(f"trustee_{i}", create=True) for i in range(1, TALLY_N_SHARES + 1)}
+
+recent_votes = {} # address -> times of its requests in the last second
+recent_votes_lock = threading.Lock()
+
 
 # Load (or reload) the registrar's public-key database from disk.
-def _load_public_keys_database_on_demand():
-    global PUBLIC_KEYS_DATABASE
-    if os.path.exists(PUBLIC_KEYS_DB_FILE):
-        with open(PUBLIC_KEYS_DB_FILE, "r") as f:
-            try:
-                updated_db = json.load(f)
-                PUBLIC_KEYS_DATABASE = updated_db
-                print(f"Reloaded public keys for voters: {list(PUBLIC_KEYS_DATABASE.keys())}")
-            except json.JSONDecodeError:
-                print(f"Error: {PUBLIC_KEYS_DB_FILE} is corrupted or empty. Public key database is empty after reload attempt.")
-                PUBLIC_KEYS_DATABASE = {}
-    else:
-        print(f"Warning: {PUBLIC_KEYS_DB_FILE} not found. Public key database is empty after reload attempt.")
-        PUBLIC_KEYS_DATABASE = {}
-
-_load_public_keys_database_on_demand() # initial load on server startup
-
-# Voter IDs that have already cast a valid vote, used to prevent double voting.
-VOTED_IDS = set()
-
-# Audit log of accepted ballots.
-BALLOTS = []
-
-# Load and deserialize a voter's public key for signature verification.
-# Returns None if the voter is unknown or the stored key is invalid.
-def load_public_key_for_voter(voter_id):
-
-    public_pem_str = PUBLIC_KEYS_DATABASE.get(voter_id)
-
-    if public_pem_str is None:
-        print(f"Error: Public key for voter ID '{voter_id}' not found in database.")
-        return None
-
+def load_public_keys_database():
     try:
-        public_key = serialization.load_pem_public_key(
-            public_pem_str.encode('utf-8'),
-            backend=default_backend()
-        )
-        return public_key
+        with open(PUBLIC_KEYS_DB_FILE) as f:
+            keys = json.load(f)
+    except FileNotFoundError:
+        print(f"Warning: {PUBLIC_KEYS_DB_FILE} not found. Nobody is registered yet.")
+        keys = {}
+    except json.JSONDecodeError:
+        print(f"Error: {PUBLIC_KEYS_DB_FILE} is corrupted. Nobody is registered until it's fixed.")
+        keys = {}
+    with election.lock:
+        election.public_keys = keys
+    print(f"Loaded public keys for {len(keys)} voters.")
 
-    except ValueError as e:
-        print(f"Error loading public key for voter ID '{voter_id}': {e}")
-        return None
+load_public_keys_database() # initial load on server startup
+
+
+# The exact bytes a voter signs. The client builds the same message.
+def vote_message(election_id, voter_id, candidate):
+    return json.dumps([election_id, voter_id, candidate]).encode("utf-8")
+
+
+# Is this address sending votes too quickly?
+def rate_limited(address):
+    now = time.monotonic()
+    with recent_votes_lock:
+        for other in [a for a, times in recent_votes.items() if now - times[-1] >= 1]:
+            del recent_votes[other]
+        times = [t for t in recent_votes.get(address, []) if now - t < 1]
+        if len(times) >= MAX_VOTES_PER_SECOND:
+            return True
+        recent_votes[address] = times + [now]
+        return False
+
+
+# Anything wrong with a request: answered with this status and message.
+class RequestError(Exception):
+    def __init__(self, status_code, message):
+        super().__init__(message)
+        self.status_code = status_code
+
 
 # HTTP handler for the voting API: vote submission, admin actions, and status/results endpoints.
 class VotingServerHandler(BaseHTTPRequestHandler):
+    timeout = REQUEST_TIMEOUT_SECONDS
+
     # Send a JSON HTTP response with the given status code.
-    def respond(self, status_code, data=None, content_type='application/json'):
+    def respond(self, status_code, data):
+        body = json.dumps(data).encode("utf-8")
         self.send_response(status_code)
-        self.send_header('Content-type', content_type)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        if data:
-            self.wfile.write(json.dumps(data).encode('utf-8'))
+        self.wfile.write(body)
 
-    #   Route POST requests: admin actions (/open, /close, /reload_keys), vote casting, and tally publication.
-    #   A vote is accepted only if the election is open, all fields are present, the candidate is valid,
-    #   and the ECDSA signature verifies against the voter's registered public key.
+    # Read a JSON object from the request body.
+    def read_json(self):
+        if self.headers.get_content_type() != "application/json":
+            raise RequestError(400, "Content-Type must be application/json")
+        length = self.headers.get("Content-Length", "")
+        if not length.isdecimal():
+            raise RequestError(411, "Content-Length is required")
+        if int(length) > MAX_BODY_BYTES:
+            raise RequestError(413, "Request body is too large")
+        try:
+            data = json.loads(self.rfile.read(int(length)))
+        except ValueError:
+            raise RequestError(400, "Invalid JSON format") from None
+        if not isinstance(data, dict):
+            raise RequestError(400, "Expected a JSON object")
+        return data
+
+    def require_token(self, token, who):
+        if not header_matches(self.headers.get("Authorization"), token):
+            raise RequestError(401, f"This needs the {who} token.")
+
+    def handle_request(self, routes):
+        url = urlparse(self.path)
+        try:
+            if url.path not in routes:
+                raise RequestError(404, "Endpoint not found")
+            self.respond(200, routes[url.path](parse_qs(url.query)))
+        except RequestError as e:
+            print(f"Rejected {self.command} {url.path}: {e}")
+            self.respond(e.status_code, {"error": str(e)})
+
     def do_POST(self):
-        # Admin can open and close election, as well as reload keys
-        if self.path in ['/open', '/close', '/reload_keys']:
-            self._handle_admin_post()
-            return
+        self.handle_request({"/open": self.open_election, "/close": self.close_election,
+                             "/reload_keys": self.reload_keys, "/vote": self.vote,
+                             "/publish_tally": self.publish_tally})
 
-        # Vote handling
-        if self.path == '/vote':
-            # Only accept votes while the election is OPEN.
-            with election_state_lock:
-                if ELECTION_STATE["status"] != "OPEN":
-                    self.respond(403, {"error": "Election is not open for voting."})
-                    print("Rejected vote: Election is closed.")
-                    return
-
-            # Require a JSON body.
-            content_type = self.headers.get('Content-Type')
-            if content_type != 'application/json':
-                self.respond(400, {"error": "Content-Type must be application/json"})
-                return
-
-            content_length = int(self.headers['Content-Length'])
-            post_data = self.rfile.read(content_length)
-
-            try:
-                request_data = json.loads(post_data.decode('utf-8'))
-            except json.JSONDecodeError:
-                self.respond(400, {"error": "Invalid JSON format"})
-                return
-
-            voter_id = request_data.get('voter_id')
-            candidate = request_data.get('candidate')
-            sign_b64 = request_data.get('signature')
-
-            # Reject the request if any required field is missing.
-            missing_fields = []
-            if voter_id is None:
-                missing_fields.append("voter_id")
-            if candidate is None:
-                missing_fields.append("candidate")
-            if sign_b64 is None:
-                missing_fields.append("signature")
-
-            if missing_fields:
-                self.respond(400, {"error": f"Missing required fields: {', '.join(missing_fields)}"})
-                print(f"Rejected vote due to missing fields: {', '.join(missing_fields)}")
-                return
-
-            # Rate-limit per voter to throttle rapid repeat requests (basic DoS protection).
-            current_time = time.time()
-            if voter_id in LAST_REQUEST_TIME:
-                time_since_last_request = current_time - LAST_REQUEST_TIME[voter_id]
-
-                if time_since_last_request < RATE_LIMIT_SECONDS:
-                    self.respond(429, {"error": f"Rate limit exceeded for voter_id '{voter_id}'. Please wait {RATE_LIMIT_SECONDS - int(time_since_last_request)} seconds."})
-                    print(f"Rejected vote from {voter_id} due to rate limit (DoS protection).")
-                    return
-
-            LAST_REQUEST_TIME[voter_id] = current_time # update last request time for this voter
-
-            # Reject unknown candidates.
-            if candidate not in ALLOWED_CANDIDATES:
-                self.respond(400, {"error": f"Invalid candidate: {candidate}. Allowed candidates are: {', '.join(ALLOWED_CANDIDATES)}"})
-                print(f"Rejected vote from {voter_id} due to invalid candidate: {candidate}")
-                return
-
-            # Verify the ECDSA signature against the voter's registered public key.
-            public_key = load_public_key_for_voter(voter_id)
-            if public_key is None:
-                self.respond(400, {"error": f"Voter ID '{voter_id}' is not registered or public key is invalid. Please ensure keys are registered and reloaded."})
-                return
-
-            try:
-                signature = base64.b64decode(sign_b64)
-            except (base64.binascii.Error, TypeError):
-                self.respond(400, {"error": "Invalid signature format (not valid base64)."})
-                print(f"Rejected vote from {voter_id} due to invalid signature format.")
-                return
-
-            # Rebuild the exact message the client signed; it must match byte-for-byte.
-            message_to_verify = f"{voter_id},{candidate}".encode('utf-8')
-
-            try:
-                public_key.verify(
-                    signature,
-                    message_to_verify,
-                    ec.ECDSA(hashes.SHA256())
-                )
-                # Signature valid: record the vote and keep the ballot for auditing.
-                with election_state_lock: # Protect VOTE_COUNTS, BALLOTS and VOTED_IDS access
-                    # Reject a second vote from a voter who has already voted.
-                    if voter_id in VOTED_IDS:
-                        self.respond(409, {"error": f"Voter '{voter_id}' has already voted."})
-                        print(f"Rejected duplicate vote from {voter_id}.")
-                        return
-                    VOTE_COUNTS[candidate] += 1
-                    VOTED_IDS.add(voter_id)
-                    BALLOTS.append(request_data) # Store the ballot for auditing
-
-                print(f"VALID vote recorded from {voter_id} for: {candidate}. Current tally: {VOTE_COUNTS[candidate]}")
-                self.respond(200, {"message": f"Vote for {candidate} successfully recorded from voter {voter_id}."})
-            
-            except InvalidSignature:
-                print(f"INVALID signature from {voter_id} for: {candidate}. Vote rejected.")
-                self.respond(401, {"error": "Invalid signature. Vote rejected."}) # Unauthorized
-            
-            except Exception as e:
-                print(f"An unexpected error occurred during signature verification: {e}")
-                self.respond(500, {"error": f"Internal server error during signature verification: {str(e)}"})
-        
-        elif self.path == '/publish_tally':
-            content_type = self.headers.get('Content-Type')
-            if content_type != 'application/json':
-                self.respond(400, {"error": "Content-Type must be application/json"})
-                return
-
-            content_length = int(self.headers['Content-Length'])
-            post_data = self.rfile.read(content_length)
-
-            try:
-                published_tally = json.loads(post_data.decode('utf-8'))
-                if not isinstance(published_tally, dict) or not all(c in published_tally for c in ALLOWED_CANDIDATES):
-                    self.respond(400, {"error": "Invalid tally format. Expected JSON object with candidate votes."})
-                    return
-
-            except json.JSONDecodeError:
-                self.respond(400, {"error": "Invalid JSON format for tally."})
-                return
-
-            with election_state_lock:
-                if ELECTION_STATE["status"] != "CLOSED":
-                    self.respond(403, {"error": "Tally can only be published when election is CLOSED."})
-                    return
-            
-                global PUBLIC_FINAL_TALLY
-                PUBLIC_FINAL_TALLY = published_tally
-                self.respond(200, {"message": "Final tally successfully published."})
-                print(f"ADMIN: Final tally published: {PUBLIC_FINAL_TALLY}")
-
-        else:
-            self.respond(404, {"error": "Endpoint not found"})
-
-    def _handle_admin_post(self):
-
-        global TALLY_SHARES
-        global VOTE_COUNTS
-        global LAST_REQUEST_TIME # clear rate limit tracker when election opens
-
-        content_length = int(self.headers['Content-Length']) if 'Content-Length' in self.headers else 0
-        
-        if content_length > 0:
-            self.rfile.read(content_length) # discard body
-
-        with election_state_lock:
-            current_status = ELECTION_STATE["status"]
-            if self.path == '/open':
-                if current_status == "OPEN":
-                    self.respond(200, {"message": "Election is already open."})
-                
-                else:
-                    ELECTION_STATE["status"] = "OPEN" # reset vote counts on new election
-                    for candidate in VOTE_COUNTS:
-                        VOTE_COUNTS[candidate] = 0
-                        TALLY_SHARES[candidate] = [] # clear previous shares
-                    BALLOTS.clear()
-                    VOTED_IDS.clear() # let voters vote again in the new election
-                    LAST_REQUEST_TIME.clear() # clear rate limit tracker
-                    self.respond(200, {"message": "Election opened successfully."})
-                    print("ADMIN: Election state changed to OPEN. Vote counts reset.")
-            
-            elif self.path == '/close':
-                if current_status == "CLOSED":
-                    self.respond(200, {"message": "Election is already closed."})
-                
-                else:
-                    ELECTION_STATE["status"] = "CLOSED"
-                    # Generate Shamir shares for final vote counts for each candidate
-                    for candidate, count in VOTE_COUNTS.items():
-                        TALLY_SHARES[candidate] = generate_shares(
-                            count, TALLY_N_SHARES, TALLY_THRESHOLD, TALLY_SHAMIR_PRIME
-                            )
-
-                    global PUBLIC_FINAL_TALLY
-                    PUBLIC_FINAL_TALLY = None # clear any previously published tally when election closes
-                    
-                    self.respond(200, {"message": "Election closed successfully."})
-                    print("ADMIN: Election state changed to CLOSED. Tally shares generated.")
-            
-            elif self.path == '/reload_keys':
-                _load_public_keys_database_on_demand()
-                self.respond(200, {"message": "Public keys database reloaded."})
-                print("ADMIN: Public keys database reloaded by explicit request.")
-            
-            else:
-                self.respond(404, {"error": "Admin endpoint not found."})
-
-    # Route GET requests: /status, /results (only once CLOSED and published), and /get_tally_shares.
     def do_GET(self):
-        parsed_path = urlparse(self.path)
-        path = parsed_path.path
-        query_params = parse_qs(parsed_path.query)
+        self.handle_request({"/status": self.status, "/results": self.results,
+                             "/get_tally_shares": self.tally_share})
 
-        if path == '/status':
-            with election_state_lock:
-                self.respond(200, ELECTION_STATE)
-                print(f"Status requested. Current state: {ELECTION_STATE['status']}")
-        
-        elif path == '/results':
-            with election_state_lock:
-                
-                if ELECTION_STATE["status"] != "CLOSED":
-                    self.respond(403, {"error": "Results can only be retrieved when the election is closed."})
-                    print("Rejected results request: Election is open.")
-                    return
+    # ----- voting -----
 
-                global PUBLIC_FINAL_TALLY
-                if PUBLIC_FINAL_TALLY is None:
-                    self.respond(200, {
-                        "message": f"Election results are secured using Shamir Secret Sharing ({TALLY_THRESHOLD} of {TALLY_N_SHARES} shares required).",
-                        "instructions": "The administrator must reconstruct the results and then publish them before they are viewable here."
-                    })
-                    print("Results requested. Tally not yet published by admin.")
-                
-                else:
-                    self.respond(200, {
-                        "message": "Final Election Tally (Published by Administrator):",
-                        "tally": PUBLIC_FINAL_TALLY
-                    })
-                    print(f"Results requested. Publicly published tally returned: {PUBLIC_FINAL_TALLY}")
-            
-        elif path == '/get_tally_shares':
-            with election_state_lock:
-                if ELECTION_STATE["status"] != "CLOSED":
-                    self.respond(403, {"error": "Tally shares can only be retrieved when the election is closed."})
-                    print("Rejected tally share request: Election is open.")
-                    return
-                
-                share_id_str = query_params.get('share_id')
-                if not share_id_str:
-                    self.respond(400, {"error": "Missing 'share_id' query parameter."})
-                    return
+    # A vote is accepted only if the election is open, all fields are present, the candidate
+    # is valid, the voter hasn't voted yet, and the ECDSA signature verifies against the
+    # voter's registered public key.
+    def vote(self, _query):
+        if rate_limited(self.client_address[0]):
+            raise RequestError(429, "Too many requests. Please try again in a second.")
+        data = self.read_json()
+        wrong = [f for f in ("voter_id", "candidate", "signature") if not isinstance(data.get(f), str)]
+        if wrong:
+            raise RequestError(400, f"Missing or invalid fields: {', '.join(wrong)}")
+        voter_id, candidate = data["voter_id"], data["candidate"]
+        if candidate not in ALLOWED_CANDIDATES:
+            raise RequestError(400, f"Invalid candidate. Allowed candidates are: {', '.join(ALLOWED_CANDIDATES)}")
 
-                try:
-                    requested_share_id = int(share_id_str[0])
-                    if not (1 <= requested_share_id <= TALLY_N_SHARES):
-                        raise ValueError
-                
-                except (ValueError, IndexError):
-                    self.respond(400, {"error": f"'share_id' must be an integer between 1 and {TALLY_N_SHARES}."})
-                    return
+        with election.lock:
+            self.require_status("OPEN", "Election is not open for voting.")
+            election_id = election.election_id
+            public_pem = election.public_keys.get(voter_id)
+        if public_pem is None:
+            raise RequestError(400, f"Voter ID '{voter_id}' is not registered.")
+        try:
+            signature = base64.b64decode(data["signature"], validate=True)
+            public_key = serialization.load_pem_public_key(public_pem.encode("utf-8"))
+            public_key.verify(signature, vote_message(election_id, voter_id, candidate), ec.ECDSA(hashes.SHA256()))
+        except binascii.Error:
+            raise RequestError(400, "Invalid signature format (not valid base64).") from None
+        except InvalidSignature:
+            raise RequestError(401, "Invalid signature. Vote rejected.") from None
 
-                # Collect shares for all candidates for the requested share_id
-                shares_for_id = {}
-                for candidate, candidate_shares in TALLY_SHARES.items():
-                    if requested_share_id - 1 < len(candidate_shares):
-                        shares_for_id[candidate] = candidate_shares[requested_share_id - 1] [1]
-                    
-                    else:
-                        self.respond(500, {"error": f"Server error: Share ID {requested_share_id} not found for candidate {candidate}."})
-                        return
-                    
-                self.respond(200, {"share_id": requested_share_id, "candidate_tally_shares": shares_for_id, "message": f"Shamir share {requested_share_id} retrieved for all candidate tallies."})
-                print(f"Tally share {requested_share_id} requested and returned.")
-            
-        else:
-            self.respond(404, {"error": "Endpoint not found"})
-        
+        # Signature valid: record the vote, unless the election changed in the meantime.
+        with election.lock:
+            self.require_status("OPEN", "Election is not open for voting.")
+            if election.election_id != election_id:
+                raise RequestError(409, "A new election has started. Please vote again.")
+            if voter_id in election.voted_ids:
+                raise RequestError(409, f"Voter '{voter_id}' has already voted.")
+            election.vote_counts[candidate] += 1
+            election.voted_ids.add(voter_id)
+            election.ballots.append(data)
+            print(f"Valid vote recorded from {voter_id}. {len(election.ballots)} votes so far.")
+        return {"message": f"Vote for {candidate} successfully recorded from voter {voter_id}."}
+
+    # ----- admin -----
+
+    def open_election(self, _query):
+        self.require_token(ADMIN_TOKEN, "admin")
+        with election.lock:
+            if election.status == "OPEN":
+                return {"message": "Election is already open."}
+            election.reset()
+            election.final_tally = None
+            election.status = "OPEN"
+        print("ADMIN: Election opened. Vote counts reset.")
+        return {"message": "Election opened successfully."}
+
+    # Close the election and split each candidate's count into shares, one per trustee.
+    def close_election(self, _query):
+        self.require_token(ADMIN_TOKEN, "admin")
+        with election.lock:
+            if election.status == "CLOSED":
+                return {"message": "Election is already closed."}
+            for candidate, count in election.vote_counts.items():
+                election.shares[candidate], election.commitments[candidate] = vss.deal(
+                    count, TALLY_N_SHARES, TALLY_THRESHOLD)
+            election.status = "CLOSED"
+        print("ADMIN: Election closed. Tally shares generated.")
+        return {"message": "Election closed successfully."}
+
+    def reload_keys(self, _query):
+        self.require_token(ADMIN_TOKEN, "admin")
+        load_public_keys_database()
+        return {"message": "Public keys database reloaded."}
+
+    def publish_tally(self, _query):
+        self.require_token(ADMIN_TOKEN, "admin")
+        tally = self.read_json()
+        if set(tally) != set(ALLOWED_CANDIDATES) or not all(type(v) is int and v >= 0 for v in tally.values()):
+            raise RequestError(400, "Invalid tally format. Expected a vote count for each candidate.")
+        with election.lock:
+            self.require_status("CLOSED", "Tally can only be published when election is CLOSED.")
+            election.final_tally = tally
+        print(f"ADMIN: Final tally published: {tally}")
+        return {"message": "Final tally successfully published."}
+
+    # ----- status, shares and results -----
+
+    def status(self, _query):
+        with election.lock:
+            return {"status": election.status, "election_id": election.election_id}
+
+    # One trustee's shares, one per candidate. Each trustee's token only works for their own.
+    def tally_share(self, query):
+        share_id = query.get("share_id", [""])[0]
+        if not share_id.isdecimal() or int(share_id) not in TRUSTEE_TOKENS:
+            raise RequestError(400, f"'share_id' must be an integer between 1 and {TALLY_N_SHARES}.")
+        share_id = int(share_id)
+        self.require_token(TRUSTEE_TOKENS[share_id], f"trustee {share_id}")
+        with election.lock:
+            self.require_status("CLOSED", "Tally shares can only be retrieved when the election is closed.")
+            if not election.shares:
+                raise RequestError(404, "No election has been held yet.")
+            return {"share_id": share_id,
+                    "candidate_tally_shares": {c: {"value": s[share_id - 1].value, "blind": s[share_id - 1].blind}
+                                               for c, s in election.shares.items()},
+                    "commitments": election.commitments}
+
+    def results(self, _query):
+        with election.lock:
+            self.require_status("CLOSED", "Results can only be retrieved when the election is closed.")
+            if election.final_tally is None:
+                return {"message": "Election results are secured using Shamir Secret Sharing "
+                                   f"({TALLY_THRESHOLD} of {TALLY_N_SHARES} shares required).",
+                        "instructions": "The administrator must reconstruct the results and then publish them "
+                                        "before they are viewable here."}
+            return {"message": "Final Election Tally (Published by Administrator):", "tally": election.final_tally}
+
+    # Call with the lock held.
+    def require_status(self, status, message):
+        if election.status != status:
+            raise RequestError(403, message)
+
+    def log_message(self, *_args):
+        pass # the handlers print what matters
+
+
 # Start the HTTP server on localhost:5000 and run until interrupted.
-def run_server(server_class=HTTPServer, handler_class=VotingServerHandler, port=5000):
-    server_address = ('127.0.0.1', port)  # loopback only: the admin endpoints have no authentication
-    httpd = server_class(server_address, handler_class)
+def run_server(port=5000):
+    # Loopback only, because the connection isn't encrypted. Each request gets its own
+    # thread, so one slow client doesn't hold up the others.
+    httpd = ThreadingHTTPServer(("127.0.0.1", port), VotingServerHandler)
+    httpd.daemon_threads = True
     print(f"Starting server on port {port}...")
-
-    print(f"Shamir Secret Sharing for Tally: N_SHARES={TALLY_N_SHARES}, "
-          f"THRESHOLD={TALLY_THRESHOLD}, PRIME={TALLY_SHAMIR_PRIME}")
+    print(f"Shamir Secret Sharing for Tally: N_SHARES={TALLY_N_SHARES}, THRESHOLD={TALLY_THRESHOLD}")
     # It should run until manually stopped.
     try:
         httpd.serve_forever()
